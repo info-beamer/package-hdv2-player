@@ -35,7 +35,7 @@ class AlternativeLooper(object):
     def next(self):
         return self._count() % (1*2*3*4*5*6*7*8*9*10)
 
-TagFilter = namedtuple(
+TagFilter= namedtuple(
     "TagFilter",
     "selector cycles"
 )
@@ -109,11 +109,9 @@ class ItemGenerator(object):
         return False
 
     def start_trigger(self, selector, cycles=1, on_active='ignore'):
-        if self._trigger is not None:
-            if on_active == 'ignore':
-                log('trigger already active (%r), ignoring' % (self._trigger,))
-                return False
-            log('trigger already active (%r), restarting' % (self._trigger,))
+        if self._trigger is not None and on_active == 'ignore':
+            log('trigger already active (%r), ignoring' % (self._trigger,))
+            return False
 
         config = common_config()
         if config is None:
@@ -124,6 +122,8 @@ class ItemGenerator(object):
             log('no playlist slot matches trigger selector %r, ignoring' % (selector,))
             return False
 
+        if self._trigger is not None:
+            log('trigger already active (%r), restarting' % (self._trigger,))
         self._trigger = TriggerState(selector, cycles)
         log('activated trigger: %r' % (self._trigger,))
         return True
@@ -178,7 +178,7 @@ class ItemGenerator(object):
 
         return Item(
             config_hash = config.config_hash,
-            item_idx = item_idx + 1,
+            item_idx = item_idx+1,
             duration = duration,
             cnt = self._item_idx_count[item_idx].next(),
             rnd = random.randint(0, 2**20),
@@ -189,14 +189,11 @@ class ItemGenerator(object):
         playlist = config.playlist
         while self._trigger is not None:
             trigger = self._trigger
-
-            # Scan remaining slots in the current cycle (ignoring schedule)
             for idx in xrange(trigger.item_idx + 1, len(playlist)):
                 if match_selector(trigger.selector, get_slot_tags(playlist[idx])):
                     trigger.item_idx = idx
                     return self._build_item(config, idx, now)
 
-            # End of playlist reached for current trigger cycle
             if trigger.cycles_left is not None:
                 trigger.cycles_left -= 1
                 if trigger.cycles_left <= 0:
@@ -204,30 +201,26 @@ class ItemGenerator(object):
                     self._trigger = None
                     return None
 
-            # Start next cycle from the beginning of the playlist
             if trigger.item_idx == -1:
-                # Full scan from start found no matching slots (e.g. config changed)
                 log('trigger has no matching slots anymore, clearing: %r' % (trigger,))
                 self._trigger = None
                 return None
             trigger.item_idx = -1
-
         return None
 
-    def has_playable_item(self):
+    def has_playable(self):
         config = common_config()
         if config is None:
             log("no common config")
             return False
 
-        playlist = config.playlist
         if self._trigger is not None:
             if self._has_matching_trigger_slot(config, self._trigger.selector):
                 return True
 
         now = time.time()
         selector = self._tag_filters[0].selector if self._tag_filters else None
-        for item in playlist:
+        for item in config.playlist:
             if not item['schedule'].is_active_at(now):
                 continue
             if selector is not None and not match_selector(selector, get_slot_tags(item)):
@@ -243,7 +236,6 @@ class ItemGenerator(object):
 
         now = time.time()
 
-        # Prioritize active trigger over normal scheduled playlist
         if self._trigger is not None:
             trigger_item = self._get_next_trigger_item(config, now)
             if trigger_item is not None:
@@ -251,9 +243,6 @@ class ItemGenerator(object):
 
         # find next playable item within the common playlist
         playlist = config.playlist
-        if not playlist:
-            return None
-
         for probe in xrange(len(playlist)):
             self._item_idx = (self._item_idx + 1) % len(playlist)
 
@@ -281,7 +270,7 @@ class ItemGenerator(object):
 
 class MainPlayer(Plugin):
     def __init__(self):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._item_generator = ItemGenerator()
         self._play_next_interrupt = threading.Event()
         start_worker(self.scheduler)
@@ -305,16 +294,9 @@ class MainPlayer(Plugin):
 
     @rpc_call
     def set_filter(self, selectors, cycles=None):
-        if not isinstance(selectors, list):
-            raise ValueError("invalid selectors value")
-        selector = [set(tags) for tags in selectors]
-        if cycles is not None:
-            cycles = int(cycles)
         with self._lock:
-            self._item_generator.reset_tag_filter()
-            self._item_generator.apply_tag_filter(TagFilter(
-                selector, cycles
-            ))
+            self.reset_filter()
+            self.add_filter(selectors, cycles)
 
     @rpc_call
     def play_next(self):
@@ -353,7 +335,7 @@ class MainPlayer(Plugin):
                 self._play_next_interrupt
             ):
                 # Interrupted?
-                log("Interrupted. Playing next item in %.2fs" % INTERRUPT_PRELOAD)
+                log("Interrupted. Playing next item in %.fs" % INTERRUPT_PRELOAD)
                 next_switch = local_time() + INTERRUPT_PRELOAD
 
             # Decide on next item
@@ -361,23 +343,11 @@ class MainPlayer(Plugin):
             with self._lock:
                 self._play_next_interrupt.clear()
                 if suspend_depth > 0:
-                    has_item = self._item_generator.has_playable_item()
-                    item = None
+                    item = FALLBACK_ITEM if self._item_generator.has_playable() else None
                 else:
-                    has_item = False
                     item = self._item_generator.get_next()
 
-            if suspend_depth > 0:
-                if has_item:
-                    log("items returning. exiting fallback soon")
-                    item = FALLBACK_ITEM
-                    suspend_depth -= 1
-                else:
-                    log("nothing scheduled. using fallback")
-                    item = FALLBACK_ITEM
-                    if should_blank:
-                        suspend_depth = min(MAX_SUSPEND_DEPTH, suspend_depth + 1)
-            elif item is None:
+            if item is None:
                 log("nothing scheduled. using fallback")
                 item = FALLBACK_ITEM
                 if should_blank:
@@ -385,7 +355,15 @@ class MainPlayer(Plugin):
                     # gets increased if setup is configured to suspend
                     # displays. Once MAX_SUSPEND_DEPTH is reached, the
                     # screen is turned off.
-                    suspend_depth = min(MAX_SUSPEND_DEPTH, suspend_depth + 1)
+                    suspend_depth = min(MAX_SUSPEND_DEPTH, suspend_depth+1)
+            elif suspend_depth > 0:
+                log("items returning. exiting fallback soon")
+                # If an item could be scheduled, but suspend_depth
+                # hasn't returned to zero yet, play fallback item as
+                # a placeholder while the display is slowly turning
+                # back on.
+                item = FALLBACK_ITEM
+                suspend_depth -= 1
 
             log("next up: %r" % (item,))
 
