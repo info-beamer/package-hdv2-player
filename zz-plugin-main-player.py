@@ -52,7 +52,7 @@ class TriggerState(object):
         )
 
 def get_slot_tags(item):
-    tags = set(item['asset']['tags'])
+    tags = set(item['asset'].get('tags', ()))
     extra_tags = item.get('extra_tags')
     if extra_tags:
         tags |= set(tag.strip() for tag in extra_tags.split(',') if tag.strip())
