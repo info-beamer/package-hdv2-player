@@ -40,6 +40,36 @@ TagFilter= namedtuple(
     "selector cycles"
 )
 
+class TriggerState(object):
+    def __init__(self, selector, cycles):
+        self.selector = selector
+        self.cycles_left = cycles
+        self.item_idx = -1
+
+    def __repr__(self):
+        return "TriggerState(selector=%r, cycles_left=%r, item_idx=%r)" % (
+            self.selector, self.cycles_left, self.item_idx
+        )
+
+def get_slot_tags(item):
+    tags = set(item['asset'].get('tags', ()))
+    extra_tags = item.get('extra_tags')
+    if extra_tags:
+        tags |= set(tag.strip() for tag in extra_tags.split(',') if tag.strip())
+    return tags
+
+def parse_selectors(selectors):
+    if not isinstance(selectors, list) or not selectors:
+        raise ValueError("invalid selectors value")
+    parsed = []
+    for tags in selectors:
+        if not isinstance(tags, list) or not tags:
+            raise ValueError("invalid selector tag group")
+        if not all(isinstance(tag, basestring) and tag for tag in tags):
+            raise ValueError("invalid tag value")
+        parsed.append(set(tags))
+    return parsed
+
 def match_selector(selector, tags):
     log("match filter: %r %r" % (selector, tags))
     if isinstance(selector, unicode):
@@ -62,6 +92,8 @@ class ItemGenerator(object):
         self._tag_filters = []
         self._tag_filter_cycle = 0
 
+        self._trigger = None
+
     def reset_tag_filter(self):
         self._tag_filters = []
         self._tag_filter_cycle = 0
@@ -69,6 +101,132 @@ class ItemGenerator(object):
     def apply_tag_filter(self, tag_filter):
         log('appended tag filter: %r' % (tag_filter,))
         self._tag_filters.append(tag_filter)
+
+    def _has_matching_trigger_slot(self, config, selector):
+        for item in config.playlist:
+            if match_selector(selector, get_slot_tags(item)):
+                return True
+        return False
+
+    def start_trigger(self, selector, cycles=1, on_active='ignore'):
+        if self._trigger is not None and on_active == 'ignore':
+            log('trigger already active (%r), ignoring' % (self._trigger,))
+            return False
+
+        config = common_config()
+        if config is None:
+            log('no common config, ignoring trigger')
+            return False
+
+        if not self._has_matching_trigger_slot(config, selector):
+            log('no playlist slot matches trigger selector %r, ignoring' % (selector,))
+            return False
+
+        if self._trigger is not None:
+            log('trigger already active (%r), restarting' % (self._trigger,))
+        self._trigger = TriggerState(selector, cycles)
+        log('activated trigger: %r' % (self._trigger,))
+        return True
+
+    def cancel_trigger(self):
+        if self._trigger is None:
+            log('no active trigger to cancel')
+            return False
+        log('cancelled trigger: %r' % (self._trigger,))
+        self._trigger = None
+        return True
+
+    def _build_item(self, config, item_idx, now):
+        item = config.playlist[item_idx]
+        overlay_groups = config.overlay_groups
+
+        duration = item['duration']
+        if duration == 0: # auto duration?
+            duration = 10
+            metadata = item['asset']['metadata']
+            if 'duration' in metadata:
+                duration = metadata['duration']
+
+        # Ensure there's at least a small gap between
+        # the end of playback of the previous item and
+        # the preloading of the next one.
+        duration = max(PRELOAD + 1, duration)
+
+        potential_overlay_groups = []
+        for overlay_group in overlay_groups:
+            # Try to filter out overlay groups that cannot
+            # possibly match. Those conditions not handled
+            # here are decided within the Lua code on each
+            # individual display as they depend on the base
+            # asset playing. As that depends on the device,
+            # it cannot be decided here.
+            active = True
+            for condition in overlay_group.get('conditions', ()):
+                condition_type = condition['condition_type']
+                if condition_type == 'schedule':
+                    active = active and condition['schedule'].is_active_at(now)
+                elif condition_type == 'slot_type':
+                    active = active and (
+                        condition['slot_type'] == item['slot_type']
+                    )
+                elif condition_type == 'not_slot_type':
+                    active = active and (
+                        condition['slot_type'] != item['slot_type']
+                    )
+            if active:
+                potential_overlay_groups.append(overlay_group['_id'])
+
+        return Item(
+            config_hash = config.config_hash,
+            item_idx = item_idx+1,
+            duration = duration,
+            cnt = self._item_idx_count[item_idx].next(),
+            rnd = random.randint(0, 2**20),
+            ovr = potential_overlay_groups,
+        )
+
+    def _get_next_trigger_item(self, config, now):
+        playlist = config.playlist
+        while self._trigger is not None:
+            trigger = self._trigger
+            for idx in xrange(trigger.item_idx + 1, len(playlist)):
+                if match_selector(trigger.selector, get_slot_tags(playlist[idx])):
+                    trigger.item_idx = idx
+                    return self._build_item(config, idx, now)
+
+            if trigger.cycles_left is not None:
+                trigger.cycles_left -= 1
+                if trigger.cycles_left <= 0:
+                    log('trigger finished: %r' % (trigger,))
+                    self._trigger = None
+                    return None
+
+            if trigger.item_idx == -1:
+                log('trigger has no matching slots anymore, clearing: %r' % (trigger,))
+                self._trigger = None
+                return None
+            trigger.item_idx = -1
+        return None
+
+    def has_playable(self):
+        config = common_config()
+        if config is None:
+            log("no common config")
+            return False
+
+        if self._trigger is not None:
+            if self._has_matching_trigger_slot(config, self._trigger.selector):
+                return True
+
+        now = time.time()
+        selector = self._tag_filters[0].selector if self._tag_filters else None
+        for item in config.playlist:
+            if not item['schedule'].is_active_at(now):
+                continue
+            if selector is not None and not match_selector(selector, get_slot_tags(item)):
+                continue
+            return True
+        return False
 
     def get_next(self):
         config = common_config()
@@ -78,9 +236,13 @@ class ItemGenerator(object):
 
         now = time.time()
 
+        if self._trigger is not None:
+            trigger_item = self._get_next_trigger_item(config, now)
+            if trigger_item is not None:
+                return trigger_item
+
         # find next playable item within the common playlist
         playlist = config.playlist
-        overlay_groups = config.overlay_groups
         for probe in xrange(len(playlist)):
             self._item_idx = (self._item_idx + 1) % len(playlist)
 
@@ -98,70 +260,25 @@ class ItemGenerator(object):
 
             if self._tag_filters:
                 selector = self._tag_filters[0].selector
-                slot_tags = set(item['asset']['tags']) | (
-                    set(item['extra_tags'].split(','))
-                    if 'extra_tags' in item else set()
-                )
-                if not match_selector(selector, slot_tags):
+                if not match_selector(selector, get_slot_tags(item)):
                     continue
 
-            duration = item['duration']
-            if duration == 0: # auto duration?
-                duration = 10
-                metadata = item['asset']['metadata']
-                if 'duration' in metadata:
-                    duration = metadata['duration']
-
-            # Ensure there's at least a small gap between
-            # the end of playback of the previous item and
-            # the preloading of the next one.
-            duration = max(PRELOAD + 1, duration)
-
-            potential_overlay_groups = []
-            for overlay_group in overlay_groups:
-                # Try to filter out overlay groups that cannot
-                # possibly match. Those conditions not handled
-                # here are decided within the Lua code on each
-                # individual display as they depend on the base
-                # asset playing. As that depends on the device,
-                # it cannot be decided here.
-                active = True
-                for condition in overlay_group.get('conditions', ()):
-                    condition_type = condition['condition_type']
-                    if condition_type == 'schedule':
-                        active = active and condition['schedule'].is_active_at(now)
-                    elif condition_type == 'slot_type':
-                        active = active and (
-                            condition['slot_type'] == item['slot_type']
-                        )
-                    elif condition_type == 'not_slot_type':
-                        active = active and (
-                            condition['slot_type'] != item['slot_type']
-                        )
-                if active:
-                    potential_overlay_groups.append(overlay_group['_id'])
-
-            return Item(
-                config_hash = config.config_hash,
-                item_idx = self._item_idx+1,
-                duration = duration,
-                cnt = self._item_idx_count[self._item_idx].next(),
-                rnd = random.randint(0, 2**20),
-                ovr = potential_overlay_groups,
-            )
+            return self._build_item(config, self._item_idx, now)
 
         # No playable item found?
         return None
 
 class MainPlayer(Plugin):
     def __init__(self):
+        self._lock = threading.RLock()
         self._item_generator = ItemGenerator()
         self._play_next_interrupt = threading.Event()
         start_worker(self.scheduler)
 
     @rpc_call
     def reset_filter(self):
-        self._item_generator.reset_tag_filter()
+        with self._lock:
+            self._item_generator.reset_tag_filter()
 
     @rpc_call
     def add_filter(self, selectors, cycles=None):
@@ -170,19 +287,41 @@ class MainPlayer(Plugin):
         selector = [set(tags) for tags in selectors]
         if cycles is not None:
             cycles = int(cycles)
-        self._item_generator.apply_tag_filter(TagFilter(
-            selector, cycles
-        ))
+        with self._lock:
+            self._item_generator.apply_tag_filter(TagFilter(
+                selector, cycles
+            ))
 
     @rpc_call
     def set_filter(self, selectors, cycles=None):
-        self.reset_filter()
-        self.add_filter(selectors, cycles)
+        with self._lock:
+            self.reset_filter()
+            self.add_filter(selectors, cycles)
 
     @rpc_call
     def play_next(self):
         log('triggering next item')
-        self._play_next_interrupt.set()
+        with self._lock:
+            self._play_next_interrupt.set()
+
+    @rpc_call
+    def trigger(self, selectors, cycles=1, on_active='ignore'):
+        selector = parse_selectors(selectors)
+        if cycles is not None:
+            cycles = int(cycles)
+            if cycles < 1:
+                raise ValueError("cycles must be >= 1")
+        if on_active not in ('ignore', 'restart'):
+            raise ValueError("invalid on_active mode: %r" % (on_active,))
+        with self._lock:
+            if self._item_generator.start_trigger(selector, cycles, on_active):
+                self._play_next_interrupt.set()
+
+    @rpc_call
+    def cancel_trigger(self):
+        with self._lock:
+            if self._item_generator.cancel_trigger():
+                self._play_next_interrupt.set()
 
     def scheduler(self, should_stop):
         next_switch = local_time() + 0.1 + PRELOAD
@@ -191,7 +330,6 @@ class MainPlayer(Plugin):
         while not should_stop():
             # Wake up PRELOAD seconds before the next switch..
             # .. unless interrupted
-            self._play_next_interrupt = threading.Event()
             if not sleep_until(
                 next_switch - PRELOAD,
                 self._play_next_interrupt
@@ -202,7 +340,13 @@ class MainPlayer(Plugin):
 
             # Decide on next item
             should_blank = local_config().blank
-            item = self._item_generator.get_next()
+            with self._lock:
+                self._play_next_interrupt.clear()
+                if suspend_depth > 0:
+                    item = FALLBACK_ITEM if self._item_generator.has_playable() else None
+                else:
+                    item = self._item_generator.get_next()
+
             if item is None:
                 log("nothing scheduled. using fallback")
                 item = FALLBACK_ITEM
